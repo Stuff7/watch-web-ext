@@ -2,6 +2,7 @@ const std = @import("std");
 const net = std.Io.net;
 const fmt = std.fmt;
 const json = std.json;
+const log = std.log.scoped(.app);
 
 const Io = std.Io;
 
@@ -10,8 +11,11 @@ const Browser = @This();
 io: Io,
 process: std.process.Child,
 stream: net.Stream,
-reader_buf: [1024 * 512]u8 = undefined,
-writer_buf: [1024 * 512]u8 = undefined,
+reader_buf: [reader_buf_size]u8 = undefined,
+writer_buf: [writer_buf_size]u8 = undefined,
+
+const reader_buf_size = 1024 * 512;
+const writer_buf_size = 1024 * 4;
 
 const InitError = std.process.SpawnError || net.Ip4Address.ParseError || net.Ip6Address.ParseError || net.IpAddress.ConnectError;
 
@@ -26,7 +30,7 @@ pub fn initConnect(self: *Browser, io: Io, profile_path: []const u8) InitError!v
             const client = try net.IpAddress.parse("127.0.0.1", port);
             while (true) {
                 const stream = client.connect(io, .{ .mode = .stream }) catch |e| {
-                    std.log.info("[{}] Waiting for Firefox server to start...", .{e});
+                    log.info("[{}] Waiting for Firefox server to start...", .{e});
                     try io.sleep(.fromSeconds(1), .real);
                     continue;
                 };
@@ -41,7 +45,7 @@ pub fn deinit(self: *Browser) void {
     self.process.kill(self.io);
 }
 
-var scratch_buf: [1024 * 512]u8 = undefined;
+var scratch_buf: [reader_buf_size]u8 = undefined;
 var scratch_fba = std.heap.FixedBufferAllocator.init(&scratch_buf);
 const scratch = scratch_fba.allocator();
 
@@ -50,33 +54,41 @@ const Addon = struct {
     id: []const u8,
 };
 
-pub fn reloadAddon(self: *Browser, addon: Addon) !void {
-    try self.sendMessage(.{ .to = addon.actor, .type = "reload" });
-    while (true) {
-        _ = self.readTimeout() catch |e| if (e == error.Timeout) break else return e;
-    }
+pub fn reloadAddon(self: *Browser, addon: Addon) void {
+    self.sendMessage(.{ .to = addon.actor, .type = "reload" });
+    while (self.readTimeout() != null) {}
 }
 
-pub fn installAddon(self: *Browser, gpa: std.mem.Allocator, path: []const u8) !Addon {
+pub const InstallAddonError = error{
+    MissingGreeting,
+    ExpectedGreeting,
+    GetRootFailed,
+    InstallTemporaryAddonFailed,
+    ListAddonsFailed,
+    InvalidListAddonsJson,
+    AddonActorNotFound,
+};
+
+pub fn installAddon(self: *Browser, gpa: std.mem.Allocator, path: []const u8) InstallAddonError!Addon {
     scratch_fba.reset();
-    const greeting = try self.read();
+    const greeting = self.read() catch return error.MissingGreeting;
     if (!greeting.contains("testConnectionPrefix")) return error.ExpectedGreeting;
 
-    try self.sendMessage(.{ .to = "root", .type = "getRoot" });
-    try self.sendMessage(.{
+    self.sendMessage(.{ .to = "root", .type = "getRoot" });
+    self.sendMessage(.{
         .to = (self.readField("addonsActor") orelse return error.GetRootFailed).string,
         .type = "installTemporaryAddon",
         .addonPath = path,
     });
     const addon_id = (self.readField("addon.id") orelse return error.InstallTemporaryAddonFailed).string;
 
-    try self.sendMessage(.{ .to = "root", .type = "listAddons" });
-    const addons = try json.parseFromValue(
+    self.sendMessage(.{ .to = "root", .type = "listAddons" });
+    const addons = json.parseFromValue(
         []const Addon,
         scratch,
         self.readField("addons") orelse return error.ListAddonsFailed,
         .{ .ignore_unknown_fields = true },
-    );
+    ) catch return error.InvalidListAddonsJson;
 
     const ext_actor = ext_actor: for (addons.value) |addon| {
         if (std.mem.eql(u8, addon.id, addon_id)) {
@@ -90,16 +102,16 @@ pub fn installAddon(self: *Browser, gpa: std.mem.Allocator, path: []const u8) !A
     };
 }
 
-fn sendMessage(self: *Browser, data: anytype) !void {
+fn sendMessage(self: *Browser, data: anytype) void {
     var writer = self.stream.writer(self.io, &self.writer_buf);
-    var buf: [1024 * 10]u8 = undefined;
+    var buf: [writer_buf_size]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
-    try json.Stringify.value(data, .{}, &w);
+    json.Stringify.value(data, .{}, &w) catch |e| writeFailed(e);
 
     const msg = w.buffered();
-    try writer.interface.print("{}:{s}", .{ msg.len, msg });
-    try writer.interface.flush();
-    std.log.debug(
+    writer.interface.print("{}:{s}", .{ msg.len, msg }) catch |e| writeFailed(e);
+    writer.interface.flush() catch |e| writeFailed(e);
+    log.debug(
         \\--- Send {} bytes ---
         \\{s}
         \\---------------------
@@ -118,7 +130,7 @@ fn readField(self: *Browser, comptime key: []const u8) ?json.Value {
     };
 
     while (true) {
-        const r = self.readTimeout() catch return null;
+        const r = self.readTimeout() orelse return null;
         var v = r.get(keys[0]) orelse continue;
         inline for (keys[1..]) |k| {
             v = v.object.get(k) orelse comptime continue;
@@ -128,36 +140,39 @@ fn readField(self: *Browser, comptime key: []const u8) ?json.Value {
     return null;
 }
 
-fn readTimeout(self: *Browser) (ReadError || error{Timeout})!json.ObjectMap {
-    const Outcome = union(enum) { read: ReadError!json.ObjectMap, timeout: void };
-
-    var slots: [2]Outcome = undefined;
-    var select: Io.Select(Outcome) = .init(self.io, &slots);
+fn readTimeout(self: *Browser) ?json.ObjectMap {
+    const ReadResult = union(enum) { data: ReadError!json.ObjectMap, timeout: void };
+    var slots: [2]ReadResult = undefined;
+    var select: Io.Select(ReadResult) = .init(self.io, &slots);
     defer select.cancelDiscard();
 
-    try select.concurrent(.read, read, .{self});
-    try select.concurrent(.timeout, timeoutTask, .{ self.io, Io.Duration.fromSeconds(1) });
+    select.concurrent(.data, read, .{self}) catch unreachable;
+    select.concurrent(.timeout, timeoutTask, .{ self.io, Io.Duration.fromSeconds(1) }) catch unreachable;
 
-    switch (try select.await()) {
-        .read => |r| return r,
-        .timeout => return error.Timeout,
-    }
+    return switch (select.await() catch .timeout) {
+        .timeout => null,
+        .data => |data| data catch |e| {
+            log.err("Invalid read: {}", .{e});
+            return null;
+        },
+    };
 }
 
-const ReadError = error{
-    Canceled,
-    ConcurrencyUnavailable,
-    MalformedMessage,
-    ReadFailed,
-    StreamTooLong,
-    EndOfStream,
-} || fmt.ParseIntError || json.ParseFromValueError || json.Scanner.NextError || json.Scanner.PeekError || json.Scanner.AllocError;
+pub const ReadError = error{
+    MissingColon,
+    InvalidLength,
+    PayloadTooLong,
+} || json.ParseFromValueError || json.Scanner.NextError || json.Scanner.PeekError || json.Scanner.AllocError;
 
 fn read(self: *Browser) ReadError!json.ObjectMap {
     var reader = self.stream.reader(self.io, &self.reader_buf);
-    const byte_len = try fmt.parseInt(u32, try reader.interface.takeDelimiter(':') orelse return error.MalformedMessage, 10);
-    const payload = try reader.interface.take(byte_len);
-    std.log.debug(
+    const byte_len = fmt.parseInt(
+        u32,
+        (reader.interface.takeDelimiter(':') catch null) orelse return error.MissingColon,
+        10,
+    ) catch return error.InvalidLength;
+    const payload = reader.interface.take(byte_len) catch return error.PayloadTooLong;
+    log.debug(
         \\--- Recv {} bytes ---
         \\{s}
         \\---------------------
@@ -168,6 +183,10 @@ fn read(self: *Browser) ReadError!json.ObjectMap {
 
 fn timeoutTask(io: Io, duration: Io.Duration) void {
     io.sleep(duration, .awake) catch {};
+}
+
+fn writeFailed(_: error{WriteFailed}) noreturn {
+    @panic("Browser stream write buffer is too small");
 }
 
 fn oom(_: error{OutOfMemory}) noreturn {

@@ -28,7 +28,7 @@ pub fn main(init: std.process.Init) !void {
     defer browser.deinit();
 
     const addon = try browser.installAddon(init.arena.allocator(), args.ext);
-    std.log.debug("Addon '{s}' actor '{s}'", .{ addon.id, addon.actor });
+    log.debug("Addon '{s}' actor '{s}'", .{ addon.id, addon.actor });
 
     var dir_watch = DirWatch.init(init.gpa, path_alloc, init.io, args.watch) catch |e| {
         log.err("Failed to initialize dir watch: {}", .{e});
@@ -42,7 +42,7 @@ pub fn main(init: std.process.Init) !void {
 
     while (true) {
         if (dir_watch.waitChange()) {
-            try browser.reloadAddon(addon);
+            browser.reloadAddon(addon);
         }
     }
 }
