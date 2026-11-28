@@ -14,13 +14,13 @@ stream: net.Stream,
 reader_buf: [reader_buf_size]u8 = undefined,
 writer_buf: [writer_buf_size]u8 = undefined,
 
+const port = 6000;
 const reader_buf_size = 1024 * 512;
 const writer_buf_size = 1024 * 4;
 
 const InitError = std.process.SpawnError || net.Ip4Address.ParseError || net.Ip6Address.ParseError || net.IpAddress.ConnectError;
 
 pub fn initConnect(self: *Browser, io: Io, profile_path: []const u8) InitError!void {
-    const port = 6000;
     self.* = .{
         .io = io,
         .process = try std.process.spawn(io, .{
@@ -63,6 +63,7 @@ pub const InstallAddonError = error{
     MissingGreeting,
     ExpectedGreeting,
     GetRootFailed,
+    BadExtensionPath,
     InstallTemporaryAddonFailed,
     ListAddonsFailed,
     InvalidListAddonsJson,
@@ -78,7 +79,7 @@ pub fn installAddon(self: *Browser, gpa: std.mem.Allocator, path: []const u8) In
     self.sendMessage(.{
         .to = (self.readField("addonsActor") orelse return error.GetRootFailed).string,
         .type = "installTemporaryAddon",
-        .addonPath = path,
+        .addonPath = std.Io.Dir.cwd().realPathFileAlloc(self.io, path, scratch) catch return error.BadExtensionPath,
     });
     const addon_id = (self.readField("addon.id") orelse return error.InstallTemporaryAddonFailed).string;
 

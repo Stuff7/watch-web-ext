@@ -1,6 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const linux = std.os.linux;
 const log = std.log.scoped(.app);
 
 const DirWatch = @import("DirWatch.zig");
@@ -22,6 +21,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     };
     const args = Args.init(cargs) catch return Args.writeUsage(cargs[0]);
+    if (args.help) Args.writeUsage(cargs[0]);
 
     var browser = try init.gpa.create(Browser);
     try browser.initConnect(init.io, args.profile);
@@ -42,6 +42,26 @@ pub fn main(init: std.process.Init) !void {
 
     while (true) {
         if (dir_watch.waitChange()) {
+            if (args.cmd) |cmd| {
+                var argc: usize = 0;
+                var argv: [4096][]const u8 = undefined;
+                var split = std.mem.splitScalar(u8, cmd, ' ');
+                while (split.next()) |a| : (argc += 1) {
+                    argv[argc] = a;
+                }
+                var cmd_proc = try std.process.spawn(init.io, .{ .argv = argv[0..argc], .stderr = .pipe });
+                const has_error = switch (try cmd_proc.wait(init.io)) {
+                    .exited => |code| code != 0,
+                    else => true,
+                };
+                if (has_error) {
+                    var cmd_stderr: [1024]u8 = undefined;
+                    var r = cmd_proc.stderr.?.reader(init.io, &cmd_stderr);
+                    _ = try r.interface.streamRemaining(stdout);
+                    try stdout.flush();
+                    continue;
+                }
+            }
             browser.reloadAddon(addon);
         }
     }
@@ -51,8 +71,45 @@ pub const Args = struct {
     watch: [:0]const u8,
     profile: [:0]const u8,
     ext: [:0]const u8,
+    cmd: ?[:0]const u8 = null,
+    help: bool = false,
 
-    const field_names = @typeInfo(Args).@"struct".field_names;
+    const fields = ret: {
+        const type_info = @typeInfo(Args).@"struct";
+        var field_infos: [type_info.field_names.len]struct {
+            name: []const u8,
+            required: bool,
+            positional: bool,
+            description: []const u8,
+        } = undefined;
+
+        for (type_info.field_names, type_info.field_attrs, &field_infos) |name, attr, *field| {
+            const Field = @FieldType(Args, name);
+            const field_type_info = @typeInfo(Field);
+            const T = switch (field_type_info) {
+                .array => |info| info.child,
+                .vector => |info| info.child,
+                .pointer => |info| info.child,
+                .optional => |info| info.child,
+                else => Field,
+            };
+
+            field.* = .{
+                .name = name,
+                .required = field_type_info != .optional and attr.default_value_ptr == null,
+                .positional = T != bool,
+                .description = switch (std.meta.stringToEnum(std.meta.FieldEnum(Args), name).?) {
+                    .watch => "directory to watch",
+                    .ext => "path to extension file",
+                    .profile => "path to firefox profile",
+                    .cmd => "command to run on file changes",
+                    .help => "display this help and exit",
+                },
+            };
+        }
+        break :ret field_infos;
+    };
+
     pub const E = error{ MissingArgValue, MissingArg };
 
     pub fn init(args: []const [:0]const u8) E!Args {
@@ -60,23 +117,26 @@ pub const Args = struct {
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
-            inline for (field_names) |name| {
-                if (@field(ret, name).len != 0) comptime continue;
-                if (std.mem.eql(u8, arg, "-" ++ name[0..1]) or std.mem.eql(u8, arg, "--" ++ name)) {
-                    i += 1;
-                    if (i >= args.len) {
-                        log.err("Missing value for '{s}'", .{name});
-                        return error.MissingArgValue;
+            inline for (fields) |f| {
+                if (std.mem.eql(u8, arg, "-" ++ f.name[0..1]) or std.mem.eql(u8, arg, "--" ++ f.name)) {
+                    if (f.positional) {
+                        i += 1;
+                        if (i >= args.len) {
+                            log.err("Missing value for '{s}'", .{f.name});
+                            return error.MissingArgValue;
+                        }
+                        @field(ret, f.name) = args[i];
+                    } else {
+                        @field(ret, f.name) = true;
                     }
-                    @field(ret, name) = args[i];
                     break;
                 }
             }
         }
 
-        inline for (field_names) |name| {
-            if (@field(ret, name).len == 0) {
-                log.err("Missing arg --{s}", .{name});
+        inline for (fields) |f| {
+            if (f.required and @field(ret, f.name).len == 0) {
+                log.err("Missing arg --{s}", .{f.name});
                 return error.MissingArg;
             }
         }
@@ -85,16 +145,19 @@ pub const Args = struct {
     }
 
     pub fn writeUsage(bin_name: []const u8) void {
-        const options = Args{
-            .watch = "Directory to watch",
-            .ext = "Path to extension file",
-            .profile = "Path to firefox profile",
-        };
         log.info(ansi("Usage:", "1"), .{});
         log.info("  {s} [options]", .{bin_name});
-        log.info(ansi("Required options:", "1"), .{});
-        inline for (field_names) |name| {
-            log.info("  -{u}, --{s}\n    {s}", .{ name[0], name, @field(options, name) });
+        log.info(ansi("Required:", "1"), .{});
+        inline for (fields) |f| {
+            if (f.required) {
+                log.info("  -{u}, --{s}\n    {s}", .{ f.name[0], f.name, f.description });
+            }
+        }
+        log.info(ansi("Optional:", "1"), .{});
+        inline for (fields) |f| {
+            if (!f.required) {
+                log.info("  -{u}, --{s}\n    {s}", .{ f.name[0], f.name, f.description });
+            }
         }
     }
 };
