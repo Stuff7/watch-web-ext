@@ -18,7 +18,10 @@ const port = 6000;
 const reader_buf_size = 1024 * 512;
 const writer_buf_size = 1024 * 4;
 
-const InitError = std.process.SpawnError || net.Ip4Address.ParseError || net.Ip6Address.ParseError || net.IpAddress.ConnectError;
+const InitError = error{
+    MissingGreeting,
+    BadGreeting,
+} || std.process.SpawnError || net.Ip4Address.ParseError || net.Ip6Address.ParseError || net.IpAddress.ConnectError;
 
 pub fn initConnect(self: *Browser, io: Io, profile_path: []const u8) InitError!void {
     self.* = .{
@@ -38,6 +41,10 @@ pub fn initConnect(self: *Browser, io: Io, profile_path: []const u8) InitError!v
             }
         },
     };
+
+    scratch_fba.reset();
+    const greeting = self.read() catch return error.MissingGreeting;
+    if (!greeting.contains("testConnectionPrefix")) return error.BadGreeting;
 }
 
 pub fn deinit(self: *Browser) void {
@@ -49,7 +56,7 @@ var scratch_buf: [reader_buf_size]u8 = undefined;
 var scratch_fba = std.heap.FixedBufferAllocator.init(&scratch_buf);
 const scratch = scratch_fba.allocator();
 
-const Addon = struct {
+pub const Addon = struct {
     actor: []const u8,
     id: []const u8,
 };
@@ -60,8 +67,6 @@ pub fn reloadAddon(self: *Browser, addon: Addon) void {
 }
 
 pub const InstallAddonError = error{
-    MissingGreeting,
-    ExpectedGreeting,
     GetRootFailed,
     BadExtensionPath,
     InstallTemporaryAddonFailed,
@@ -70,16 +75,13 @@ pub const InstallAddonError = error{
     AddonActorNotFound,
 };
 
-pub fn installAddon(self: *Browser, gpa: std.mem.Allocator, path: []const u8) InstallAddonError!Addon {
+pub fn installAddon(self: *Browser, gpa: std.mem.Allocator, path: []const u8) (InstallAddonError || std.Io.Dir.RealPathFileAllocError)!Addon {
     scratch_fba.reset();
-    const greeting = self.read() catch return error.MissingGreeting;
-    if (!greeting.contains("testConnectionPrefix")) return error.ExpectedGreeting;
-
     self.sendMessage(.{ .to = "root", .type = "getRoot" });
     self.sendMessage(.{
         .to = (self.readField("addonsActor") orelse return error.GetRootFailed).string,
         .type = "installTemporaryAddon",
-        .addonPath = std.Io.Dir.cwd().realPathFileAlloc(self.io, path, scratch) catch return error.BadExtensionPath,
+        .addonPath = try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, scratch),
     });
     const addon_id = (self.readField("addon.id") orelse return error.InstallTemporaryAddonFailed).string;
 

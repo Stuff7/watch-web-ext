@@ -27,8 +27,9 @@ pub fn main(init: std.process.Init) !void {
     try browser.initConnect(init.io, args.profile);
     defer browser.deinit();
 
-    const addon = try browser.installAddon(init.arena.allocator(), args.ext);
-    log.debug("Addon '{s}' actor '{s}'", .{ addon.id, addon.actor });
+    var addon_buf: [std.Io.Dir.max_path_bytes * 2]u8 = undefined;
+    var addon_fba = std.heap.FixedBufferAllocator.init(&addon_buf);
+    var addon = installAddon(addon_fba.allocator(), browser, args.ext);
 
     var dir_watch = DirWatch.init(init.gpa, path_alloc, init.io, args.watch) catch |e| {
         log.err("Failed to initialize dir watch: {}", .{e});
@@ -50,20 +51,38 @@ pub fn main(init: std.process.Init) !void {
                     argv[argc] = a;
                 }
                 var cmd_proc = try std.process.spawn(init.io, .{ .argv = argv[0..argc], .stderr = .pipe });
+                var cmd_stderr: [1024]u8 = undefined;
+                var r = cmd_proc.stderr.?.reader(init.io, &cmd_stderr);
+                _ = try r.interface.streamRemaining(stdout);
+                try stdout.flush();
                 const has_error = switch (try cmd_proc.wait(init.io)) {
                     .exited => |code| code != 0,
                     else => true,
                 };
                 if (has_error) {
-                    var cmd_stderr: [1024]u8 = undefined;
-                    var r = cmd_proc.stderr.?.reader(init.io, &cmd_stderr);
-                    _ = try r.interface.streamRemaining(stdout);
-                    try stdout.flush();
                     continue;
                 }
             }
-            browser.reloadAddon(addon);
+
+            if (addon == null) {
+                addon_fba.reset();
+                addon = installAddon(addon_fba.allocator(), browser, args.ext);
+            }
+
+            if (addon) |a| {
+                browser.reloadAddon(a);
+            }
         }
+    }
+}
+
+fn installAddon(allocator: std.mem.Allocator, browser: *Browser, path: []const u8) ?Browser.Addon {
+    if (browser.installAddon(allocator, path)) |a| {
+        log.info("Addon '{s}' installed", .{a.id});
+        return a;
+    } else |e| {
+        log.err("Could not install addon '{s}': {}", .{ path, e });
+        return null;
     }
 }
 
