@@ -13,6 +13,8 @@ process: std.process.Child,
 stream: net.Stream,
 reader_buf: [reader_buf_size]u8 = undefined,
 writer_buf: [writer_buf_size]u8 = undefined,
+scratch_buf: [reader_buf_size]u8 = undefined,
+scratch_fba: std.heap.FixedBufferAllocator,
 
 const port = 6000;
 const reader_buf_size = 1024 * 512;
@@ -40,9 +42,10 @@ pub fn initConnect(self: *Browser, io: Io, profile_path: []const u8) InitError!v
                 break :stream stream;
             }
         },
+        .scratch_fba = .init(&self.scratch_buf),
     };
 
-    scratch_fba.reset();
+    self.scratch_fba.reset();
     const greeting = self.read() catch return error.MissingGreeting;
     if (!greeting.contains("testConnectionPrefix")) return error.BadGreeting;
 }
@@ -51,10 +54,6 @@ pub fn deinit(self: *Browser) void {
     self.stream.close(self.io);
     self.process.kill(self.io);
 }
-
-var scratch_buf: [reader_buf_size]u8 = undefined;
-var scratch_fba = std.heap.FixedBufferAllocator.init(&scratch_buf);
-const scratch = scratch_fba.allocator();
 
 pub const Addon = struct {
     actor: []const u8,
@@ -76,7 +75,8 @@ pub const InstallAddonError = error{
 };
 
 pub fn installAddon(self: *Browser, gpa: std.mem.Allocator, path: []const u8) (InstallAddonError || std.Io.Dir.RealPathFileAllocError)!Addon {
-    scratch_fba.reset();
+    self.scratch_fba.reset();
+    const scratch = self.scratch_fba.allocator();
     self.sendMessage(.{ .to = "root", .type = "getRoot" });
     self.sendMessage(.{
         .to = (self.readField("addonsActor") orelse return error.GetRootFailed).string,
@@ -180,7 +180,7 @@ fn read(self: *Browser) ReadError!json.ObjectMap {
         \\{s}
         \\---------------------
     , .{ byte_len, payload });
-    const v = try json.parseFromSlice(json.Value, scratch, payload, .{});
+    const v = try json.parseFromSlice(json.Value, self.scratch_fba.allocator(), payload, .{});
     return v.value.object;
 }
 

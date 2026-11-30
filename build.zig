@@ -4,8 +4,16 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const bin_name = "watch-web-ext";
+    const suffix = switch (optimize) {
+        .Debug => "-dbg",
+        .ReleaseFast => "",
+        .ReleaseSafe => "-s",
+        .ReleaseSmall => "-sm",
+    };
+
     const exe = b.addExecutable(.{
-        .name = "watch_web_ext",
+        .name = b.fmt("{s}{s}", .{ bin_name, suffix }),
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
