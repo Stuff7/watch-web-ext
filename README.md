@@ -1,6 +1,6 @@
 # watch-web-ext
 
-Watches a directory for file changes and hot-reloads a temporary Firefox WebExtension via the Firefox Remote Desktop Protocol.
+Watches a directory for file changes and hot-reloads a temporary Firefox WebExtension via the Firefox Remote Debugging Protocol.
 
 ## How it works
 
