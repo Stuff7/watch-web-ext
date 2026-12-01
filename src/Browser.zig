@@ -61,6 +61,7 @@ pub const Addon = struct {
 };
 
 pub fn reloadAddon(self: *Browser, addon: Addon) void {
+    self.scratch_fba.reset();
     self.sendMessage(.{ .to = addon.actor, .type = "reload" });
     while (self.readTimeout() != null) {}
 }
